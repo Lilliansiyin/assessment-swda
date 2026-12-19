@@ -116,7 +116,7 @@ quality:
     title: Fee mismatch
     dimension: accuracy
     type: row
-    severity: error     # financial integrity; downgrade to warning if self-payment is allowed
+    severity: error     # ADR-0003: warning only if partial self-payment is ever allowed
     check: abs(subsidy + credits_used - amount) <= :amount_tolerance
     message: >-
       subsidy + credits_used ({subsidy:.2f} + {credits_used:.2f}) does not equal

@@ -62,14 +62,10 @@ release. Data owners should be able to read and review the rules themselves.
 | Rule | Type | Severity |
 |---|---|---|
 | `positive_ids`, `non_negative_money`, `course_date_plausible` | row | error |
-| `fee_fully_accounted` (`subsidy + credits_used = amount` ± tolerance) | row | error |
+| `fee_fully_accounted` (`subsidy + credits_used = amount` ± tolerance): credits are disbursed from this table, so an unbalanced fee is never loaded | row | error |
 | `unique_enrollment_id` (first occurrence wins), `course_exists` | batch | error |
 | `existing_identity_unchanged`: an id already loaded for a different participant or course can't be overwritten; corrections to fee, date or name still upsert (*decided by Siyin*) | batch | error |
 | `participant_name_consistent` ([ADR-0004](0004-preserve-participant-names.md)), `course_amount_consistent` | batch | warning |
-
-> ⚠️ **Open for review:** `fee_fully_accounted` as an *error* is a financial-integrity
-> assumption (no sample row violates it). If partial self-payment is allowed, change its
-> `severity` to `warning`. That is a one-line contract change.
 
 ### Safety of authored SQL
 Rule SQL is reviewed configuration, but it is still sandboxed:
@@ -117,5 +113,7 @@ Rule SQL is reviewed configuration, but it is still sandboxed:
 - ⚠️ `enrollment_id` is assumed globally unique. With many CETs the key should become
   `(cet_id, source_enrollment_id)` (see Section 2); in the contract that is a
   `target.key` change.
+- ⚠️ `fee_fully_accounted` assumes no partial self-payment (no sample row violates it). If
+  the business allows it, downgrade the rule to `warning`, a one-line contract change.
 - ⚠️ The price-outlier rule only compares fees within one batch. A proper check would
   join a governed course price list, which is just another batch rule.

@@ -84,7 +84,7 @@ flowchart LR
 
 | | Today | Target |
 |---|---|---|
-| Calls | 200M, one record each, serial | Unique descriptions only; 64 per request × 32 concurrent × N instances |
+| Calls | 200M, one record each, serial | Unique descriptions only; 64 per request × 32 concurrent requests across N instances |
 | Serving | One real-time endpoint, shared with live traffic | Batch Transform for the backfill; a dedicated endpoint for increments |
 | I/O | Row-by-row reads and commits | Snapshot read; bulk idempotent `MERGE` |
 | Failure | Restart from zero | Checkpoint per shard; dead-letter table |
@@ -131,17 +131,17 @@ flowchart LR
 runtime = boto3.client("sagemaker-runtime", config=Config(
     max_pool_connections=32, retries={"mode": "adaptive", "max_attempts": 8}))
 
-def infer(batch):                                       # 1 request = 64 descriptions
-    body = json.dumps({"inputs": [d for _, d in batch]})
+def infer(batch):                         # 1 request = 64 (description_hash, text) pairs
+    body = json.dumps({"inputs": [text for _, text in batch]})
     out = json.loads(runtime.invoke_endpoint(EndpointName=EP, Body=body,
                                              ContentType="application/json")["Body"].read())
-    return list(zip([cid for cid, _ in batch], out["predictions"], strict=True))
+    return list(zip([h for h, _ in batch], out["predictions"], strict=True))
 
 with ThreadPoolExecutor(32) as pool:
     for chunk in read_unique_unprocessed(page_size=10_000):        # snapshot + dedupe + resume
         futures = [pool.submit(infer, chunk[i:i + 64]) for i in range(0, len(chunk), 64)]
-        bulk_upsert([r for f in as_completed(futures) for r in f.result()])
-        checkpoint(chunk[-1].key)
+        bulk_upsert([r for f in as_completed(futures) for r in f.result()])  # skills cache by hash
+        checkpoint(chunk[-1][0])           # MERGE fans each hash out to its course_ids
 ```
 
 ## 5. Expected gain (illustrative; confirm with a load test)

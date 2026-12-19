@@ -1,6 +1,6 @@
-# CET Enrolment Ingestion: Senior Data Engineer Tech Challenge
+# CET Enrolment Ingestion
 
-## 1. Solution architecture
+## 1. Solution Architecture
 
 ```mermaid
 flowchart LR
@@ -28,7 +28,7 @@ flowchart LR
 **Stack:** Python 3.12+ (3.13 pinned), `csv`/`sqlite3`, PyYAML, pydantic, uv, pytest (108 tests), ruff,
 make, GitHub Actions. Why not PySpark yet: [ADR-0001](docs/adr/0001-ingestion-stack.md).
 
-## 2. Quick start
+## 2. Quick Start
 
 Needs [uv](https://docs.astral.sh/uv/), `make` and `sqlite3` ≥ 3.44 (`make` and
 `sqlite3` ship with macOS).
@@ -86,12 +86,12 @@ More commands (`make rules`, `make show-logs`, CLI flags, how to add a rule):
 
 ## 3. Solutions
 
-### Section 1: Data ingestion pipeline
+### Section 1: Data Ingestion Pipeline
 [`src/cet_ingest/`](src/cet_ingest) runs the rules in
 [`contracts/enrolments.v1.yml`](contracts/enrolments.v1.yml). Changing a rule needs no
 code change ([ADR-0003](docs/adr/0003-data-contract-and-severities.md)).
 
-| Issue in the sample | Rows | Handling |
+| Issue in the sample | Enrolment ids | Handling |
 |---|---|---|
 | 5 date layouts; ambiguous `01-02-2024` | many | Day-first → ISO ([ADR-0002](docs/adr/0002-date-parsing-day-first.md)) |
 | Impossible `2023-02-29`, implausible `1900-06-10` | 21, 26 | Rejected |
@@ -100,28 +100,23 @@ code change ([ADR-0003](docs/adr/0003-data-contract-and-severities.md)).
 | README `enrolments` vs DB `enrollments` | — | Existing `enrollments` table |
 | *Hardening:* rows with extra fields; an id reused for another participant; a resubmitted row now invalid | — | Rejected; rejected (`existing_identity_unchanged`); last good version kept + warning |
 
-### Section 2: Database design
+### Section 2: Database Design
 [`docs/section2-database-design.md`](docs/section2-database-design.md):
 - **Layers and dedup:** Bronze → Silver (dedup by file, row, correction and business key) → Gold star schema.
 - **Many-to-many:** enrolment fact (participant ↔ course); prerequisite bridge table (course ↔ course).
 - **Checks and performance:** DQ checks at each layer boundary; partitioning, clustering, pre-computed flags.
 
-### Section 3: SQL reporting
+### Section 3: SQL Reporting
 [`sql/prerequisite_violations.sql`](sql/prerequisite_violations.sql): `json_each` + `NOT EXISTS`.
 A prerequisite counts as met only if the same participant took it **strictly earlier**
 ([ADR-0005](docs/adr/0005-prerequisite-completion-semantics.md)). Result: enrolments 10, 11, 13, 28.
 
-### Section 4: Solution design
+### Section 4: Solution Design
 [`docs/section4-solution-design.md`](docs/section4-solution-design.md):
-- **Diagnosis:** 26 ms per record most likely means a serial client in front of an under-sized endpoint. Ten other possible causes (source, sink, network, model, data shape, failures, orchestration, a flawed estimate) are listed with the evidence that tells them apart.
+- **Diagnosis:** 26 ms per record most likely means a serial client in front of an under-sized endpoint. The other hypotheses (client overhead, source, sink, network, model, data shape, failures, orchestration, a flawed estimate) are listed with the evidence that tells them apart.
 - **Serving side:** Batch Transform for the backfill; a dedicated, auto-scaled endpoint with dynamic batching for increments.
 - **Script side:** dedupe, batched concurrent calls, snapshot reads, bulk writes, checkpoints.
 - **Result:** ~60 days → hours.
-
-### Process
-[`docs/AI_USAGE.md`](docs/AI_USAGE.md) (how AI was used and curated) ·
-[`COMMIT_PLAN.md`](COMMIT_PLAN.md) (commit sequence) · CI:
-[`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 <details>
 <summary><b>Original challenge brief</b></summary>
