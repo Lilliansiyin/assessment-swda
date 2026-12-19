@@ -1,0 +1,234 @@
+# =======================================================================================
+# Data contract: CET course enrolment submissions
+# =======================================================================================
+# Format: custom, ODCS-inspired (Open Data Contract Standard: `schema`, `quality`,
+# `logicalType`, `dimension`, `severity`). See docs/adr/0003-data-contract-and-severities.md.
+#
+#   schema   -> the SHAPE of a row: columns, logical types, required, accepted date formats.
+#               Raw CSV strings are parsed into typed values. A row that cannot be parsed
+#               is always rejected (severity error).
+#   quality  -> every RULE, written in SQL and evaluated over the parsed rows staged in a
+#               temp table named `staging` (one row per CSV line, `_line` = CSV line number).
+#               Each typed column also has a `<name>__raw` twin holding the submitted text.
+#
+#   type: row    `check` is a SQL boolean expression; the row VIOLATES it when it is FALSE
+#                (NULL passes, like a SQL CHECK constraint).
+#   type: batch  `query` is a SELECT returning one row per violation; it must return
+#                `_line` and may return any columns used by `message`.
+#
+#   severity: error    -> the row is quarantined in rejected_enrollments (not loaded)
+#   severity: warning  -> the row is loaded; the finding goes to ingestion_warnings
+#
+#   message      Python format string over the violating row's columns and the params,
+#                e.g. "{course_date__raw}", "{amount:.2f}", "{min_course_date}".
+#   params       Named values referenced as :name in SQL; override at run time with
+#                `cet-ingest --param name=value`.
+#
+# Rule SQL runs under a read-only SQLite authoriser: SELECT and functions only.
+# =======================================================================================
+
+apiVersion: v1
+kind: DataContract
+id: cet-enrolments
+version: 1.1.0
+info:
+  title: CET course enrolments
+  owner: data-engineering
+  description: >
+    Course enrolments submitted by a Continuing Education and Training (CET) centre,
+    used to track registrations and learning-credit disbursement.
+
+source:
+  format: csv
+  encoding: utf-8-sig        # tolerates a BOM from Excel exports
+  header: exact              # header must have exactly the schema columns (any order)
+
+target:
+  table: enrollments         # existing table in courses.db (README spells it "enrolments")
+  key: [enrollment_id]       # upsert key -> re-runs are idempotent
+
+params:
+  min_course_date: "2000-01-01"   # plausibility floor for course dates
+  amount_tolerance: 0.005         # $ tolerance when reconciling the fee split
+
+schema:
+  - name: enrollment_id
+    logicalType: integer
+    required: true
+  - name: participant_id
+    logicalType: string
+    required: true
+  - name: participant_name
+    logicalType: string
+    required: true
+  - name: course_id
+    logicalType: integer
+    required: true
+  - name: course_date
+    logicalType: date
+    required: true
+    description: >
+      Day-first for ambiguous numeric dates (01-02-2024 = 1 Feb), consistent with the
+      unambiguous rows in the sample and Singapore convention. Stored as ISO-8601 text.
+    formats:
+      - "%Y-%m-%d"     # 2024-01-15
+      - "%Y/%m/%d"     # 2024/02/01
+      - "%d/%m/%Y"     # 15/01/2024
+      - "%d-%m-%Y"     # 01-02-2024
+      - "%d %b %Y"     # 20 Jan 2024
+  - name: amount
+    logicalType: number
+    required: true
+  - name: subsidy
+    logicalType: number
+    required: true
+  - name: credits_used
+    logicalType: number
+    required: true
+
+quality:
+  # ---------------------------------------------------------------- row-level (validity)
+  - name: positive_ids
+    title: Non-positive id
+    dimension: validity
+    type: row
+    severity: error
+    check: enrollment_id > 0 AND course_id > 0
+    message: "enrollment_id and course_id must be > 0 (got {enrollment_id}, {course_id})"
+
+  - name: non_negative_money
+    title: Negative amount
+    dimension: validity
+    type: row
+    severity: error
+    check: amount >= 0 AND subsidy >= 0 AND credits_used >= 0
+    message: "amount, subsidy and credits_used must be >= 0"
+
+  - name: course_date_plausible
+    title: Implausible date
+    dimension: validity
+    type: row
+    severity: error
+    check: course_date >= :min_course_date
+    message: "course_date '{course_date__raw}' is before the plausibility floor {min_course_date}"
+
+  - name: fee_fully_accounted
+    title: Fee mismatch
+    dimension: accuracy
+    type: row
+    severity: error     # financial integrity; downgrade to warning if self-payment is allowed
+    check: abs(subsidy + credits_used - amount) <= :amount_tolerance
+    message: >-
+      subsidy + credits_used ({subsidy:.2f} + {credits_used:.2f}) does not equal
+      amount ({amount:.2f})
+
+  # ---------------------------------------------------------------- cross-row (batch)
+  - name: unique_enrollment_id
+    title: Duplicate id
+    dimension: uniqueness
+    type: batch
+    severity: error
+    description: First occurrence in the file wins; later duplicates are rejected.
+    query: |
+      SELECT _line, enrollment_id, first_line
+      FROM (
+          SELECT _line, enrollment_id,
+                 min(_line) OVER (PARTITION BY enrollment_id) AS first_line
+          FROM staging
+      )
+      WHERE _line <> first_line
+    message: "duplicate enrollment_id {enrollment_id} (first seen on line {first_line})"
+
+  - name: course_exists
+    title: Unknown course
+    dimension: referential_integrity
+    type: batch
+    severity: error
+    query: |
+      SELECT s._line, s.course_id
+      FROM staging AS s
+      LEFT JOIN courses AS c ON c.course_id = s.course_id
+      WHERE c.course_id IS NULL
+    message: "course_id {course_id} does not exist in courses"
+
+  - name: existing_identity_unchanged
+    title: Id reused
+    dimension: consistency
+    type: batch
+    severity: error     # credits are paid from this table: never overwrite another person's enrolment
+    description: >
+      An incoming row may correct an existing enrolment (fee, date, name) but must not
+      repoint its enrollment_id to a different participant or course.
+    query: |
+      SELECT s._line, s.enrollment_id, s.participant_id, s.course_id,
+             e.participant_id AS existing_participant, e.course_id AS existing_course
+      FROM staging AS s
+      JOIN enrollments AS e ON e.enrollment_id = s.enrollment_id
+      WHERE e.participant_id <> s.participant_id OR e.course_id <> s.course_id
+    message: >-
+      enrollment_id {enrollment_id} already belongs to participant {existing_participant}
+      (course {existing_course}); refusing to overwrite with participant {participant_id}
+      (course {course_id})
+
+  - name: participant_name_consistent
+    title: Name drift
+    dimension: consistency
+    type: batch
+    severity: warning
+    description: >
+      Names are kept as submitted (participant_id is the key); rows whose name differs
+      from the participant's most frequent name in the file are flagged for follow-up.
+    query: |
+      WITH name_counts AS (
+          SELECT participant_id, participant_name,
+                 count(*) AS n, min(_line) AS first_line
+          FROM staging
+          GROUP BY participant_id, participant_name
+      ),
+      dominant AS (
+          SELECT participant_id, participant_name AS dominant_name
+          FROM (
+              SELECT *, row_number() OVER (
+                         PARTITION BY participant_id ORDER BY n DESC, first_line) AS rn
+              FROM name_counts
+          )
+          WHERE rn = 1
+      )
+      SELECT s._line, s.participant_id, s.participant_name, d.dominant_name
+      FROM staging AS s
+      JOIN dominant AS d ON d.participant_id = s.participant_id
+      WHERE s.participant_name <> d.dominant_name
+    message: >-
+      participant {participant_id}: name '{participant_name}' differs from usual
+      name '{dominant_name}'
+
+  - name: course_amount_consistent
+    title: Price outlier
+    dimension: consistency
+    type: batch
+    severity: warning
+    description: >
+      Fee differs from the course's modal fee in this file. Only applied when a unique
+      mode exists; with no clear majority there is no "normal" price to compare to.
+    query: |
+      WITH freq AS (
+          SELECT course_id, amount, count(*) AS n
+          FROM staging
+          GROUP BY course_id, amount
+      ),
+      ranked AS (
+          SELECT *, rank() OVER (PARTITION BY course_id ORDER BY n DESC) AS rk
+          FROM freq
+      ),
+      modal AS (
+          SELECT course_id, max(amount) AS modal_amount
+          FROM ranked
+          WHERE rk = 1
+          GROUP BY course_id
+          HAVING count(*) = 1            -- unique mode only
+      )
+      SELECT s._line, s.course_id, s.amount, m.modal_amount
+      FROM staging AS s
+      JOIN modal AS m ON m.course_id = s.course_id
+      WHERE s.amount <> m.modal_amount
+    message: "course {course_id}: amount {amount:.2f} differs from usual {modal_amount:.2f}"
