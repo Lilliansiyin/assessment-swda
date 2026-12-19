@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      # Same make targets as local development (see Makefile / `make ci`).
+      - name: Install dependencies (locked)
+        run: uv sync --locked
+      - name: Lint
+        run: make lint
+      - name: Test
+        run: make cov
